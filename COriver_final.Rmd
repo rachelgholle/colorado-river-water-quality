@@ -1,0 +1,341 @@
+---
+title: "Water Quality Along the Colorado River"
+subtitle: "Long-term ion trends and discharge relationships, 1980–2023"
+author: "Rachel Holle"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.align = "center")
+
+library(tidyverse)
+library(dataRetrieval)
+library(sf)
+library(tmap)
+library(plotly)
+library(trend)
+library(broom)
+
+#creating a folder
+if (!dir.exists("data")) dir.create("data")
+```
+
+# Introduction
+
+The Colorado River supplies water to about 40 million people and millions of acres of farmland across the West. Besides how much water there is, water quality matters too: dissolved ions like sodium, chloride, and sulfate affect drinking water treatment, irrigation, and crop yields.
+
+This report uses public USGS data to look at eight monitoring sites along the Colorado River and its tributaries, from the headwaters in Colorado down to Arizona. I look at two questions:
+
+1. **Have ion concentrations changed over time** during low-flow periods?
+2. **How do concentrations change with streamflow** at each site?
+
+# Data
+
+## Monitoring sites
+
+I use eight USGS monitoring sites, ordered roughly from upstream (Colorado headwaters) to downstream (Arizona).
+
+```{r sites}
+sites <- tibble(
+  siteid = c("USGS-09034500", "USGS-09069000", "USGS-09085000", "USGS-09095500",
+             "USGS-09152500", "USGS-09180000", "USGS-09180500", "USGS-09380000"),
+  basin = c("colorado1", "eagle", "roaring", "colorado3",
+            "gunnison", "dolores", "colorado4", "colorado5")
+)
+
+parameters <- c("Calcium", "Magnesium", "Sodium", "Potassium",
+                "Sulfate", "Chloride", "Bicarbonate")
+```
+
+## Water quality data
+
+Water quality samples come from the Water Quality Portal through the {dataRetrieval} package. I wrote a function that downloads and cleans the data for one site, then used `map()` to run it for every site. Values are converted to daily averages, and only measurements in mg/L are kept.
+
+```{r wq-function}
+download_clean <- function(site_table){
+
+  readWQPdata(siteid = site_table$siteid,
+              startDateLo = "1980-10-01",
+              startDateHi = "2023-09-30",
+              characteristicName = parameters,
+              sampleMedia = "Water") %>%
+    select(date = ActivityStartDate,
+           parameter = CharacteristicName,
+           units = ResultMeasure.MeasureUnitCode,
+           siteid = MonitoringLocationIdentifier,
+           value = ResultMeasureValue) %>%
+    mutate(units = trimws(units)) %>%
+    left_join(site_table, by = "siteid") %>%
+    filter(units == "mg/l") %>%
+    mutate(date = ymd(date)) %>%
+    group_by(date, parameter, siteid, basin) %>%
+    summarize(conc = mean(value, na.rm = TRUE), .groups = "drop")
+}
+```
+
+```{r wq-download}
+if (file.exists("data/wq.RDS")) {
+  wq <- readRDS("data/wq.RDS")
+} else {
+  wq <- sites %>%
+    split(.$siteid) %>%                
+    map(download_clean) %>%            
+    bind_rows()
+  saveRDS(wq, "data/wq.RDS")
+}
+```
+
+## Discharge data
+
+Daily mean discharge (cubic feet per second) for the same sites comes from USGS through `read_waterdata_daily()`.
+
+```{r q-download}
+if (file.exists("data/q.RDS")) {
+  q <- readRDS("data/q.RDS")
+} else {
+  q <- read_waterdata_daily(monitoring_location_id = sites$siteid,
+                            parameter_code = "00060",
+                            statistic_id = "00003",
+                            time = c("1980-10-01", "2023-09-30"),
+                            skipGeometry = TRUE) %>%
+    select(siteid = monitoring_location_id, date = time, Flow = value)
+  saveRDS(q, "data/q.RDS")
+}
+```
+
+The final water quality data set has `r nrow(wq)` daily observations, and the discharge data set has `r nrow(q)` daily flow values.
+
+## Study area
+
+```{r site-info}
+if (file.exists("data/site_info.RDS")) {
+  site_info <- readRDS("data/site_info.RDS")
+} else {
+  site_info <- read_waterdata_monitoring_location(monitoring_location_id = sites$siteid) %>%
+    select(siteid = monitoring_location_id,
+           name = monitoring_location_name,
+           area = drainage_area,    # square miles
+           elev = altitude) %>%     # feet
+    inner_join(sites, by = "siteid")
+  saveRDS(site_info, "data/site_info.RDS")
+}
+
+# state outlines for context
+states_sf <- tigris::states(cb = TRUE, progress_bar = FALSE) %>%
+  filter(STUSPS %in% c("CO", "UT", "AZ", "NM"))
+
+site_info <- st_transform(site_info, st_crs(states_sf))
+```
+
+```{r site-map, fig.height = 7}
+tmap_mode("plot")
+
+# zoom the map to the sites, with some padding around them
+b <- st_bbox(site_info)
+pad <- 0.6
+map_box <- st_bbox(c(xmin = b[["xmin"]] - pad, xmax = b[["xmax"]] + pad,
+                     ymin = b[["ymin"]] - pad, ymax = b[["ymax"]] + pad),
+                   crs = st_crs(site_info))
+
+tm_shape(states_sf, bbox = map_box) +
+  tm_polygons(fill = "grey95", col = "grey60") +
+  tm_text("STUSPS", col = "grey55", size = 1.2) +
+  tm_shape(site_info) +
+  tm_bubbles(size = "area",
+             fill = "#1f78b4",
+             size.legend = tm_legend(title = "Drainage area (sq mi)")) +
+  tm_labels("basin", size = 0.8) +
+  tm_title("USGS Monitoring Sites in the Upper Colorado River Basin") +
+  tm_scalebar(position = c("left", "bottom")) +
+  tm_compass(position = c("right", "top")) +
+  tm_credits("Data: USGS Water Data API; U.S. Census Bureau (state boundaries)",
+             position = c("right", "bottom")) +
+  tm_layout(frame = FALSE, legend.outside = TRUE)
+```
+
+Bubble size shows each site's drainage area. Sites farther downstream collect water from much larger areas. The farthest-downstream site, colorado5, is at Lees Ferry, Arizona, the official dividing point between the Upper and Lower Colorado River Basins.
+
+
+# Exploring the data
+
+## Concentrations over time
+
+To see long-term patterns, I calculated the median concentration of each ion for every year at each site. Sites are ordered from upstream to downstream. Hover over the points to see exact values.
+
+```{r annual}
+annual <- wq %>%
+  mutate(year = year(date),
+         basin = factor(basin, levels = sites$basin)) %>%   # upstream to downstream order
+  group_by(basin, parameter, year) %>%
+  summarize(conc = median(conc, na.rm = TRUE), .groups = "drop")
+```
+
+```{r annual-plot, fig.height = 9}
+p <- ggplot(annual, aes(x = year, y = conc, color = basin,
+                        text = paste0(basin, "<br>", year, ": ", round(conc, 1), " mg/L"))) +
+  geom_line(aes(group = basin), alpha = 0.6) +
+  geom_point(size = 1) +
+  scale_y_log10() +
+  facet_wrap(~ parameter, scales = "free_y", ncol = 2) +
+  theme_minimal() +
+  labs(x = "Year", y = "Annual median concentration (mg/L, log scale)", color = "Site")
+
+ggplotly(p, tooltip = "text")
+```
+
+## Upstream vs. downstream
+
+```{r site-summary}
+wq %>%
+  mutate(basin = factor(basin, levels = sites$basin)) %>%
+  group_by(basin, parameter) %>%
+  summarize(median_conc = round(median(conc, na.rm = TRUE), 1), .groups = "drop") %>%
+  pivot_wider(names_from = parameter, values_from = median_conc) %>%
+  knitr::kable(caption = "Median concentration (mg/L) of each ion at each site, 1980–2023")
+```
+
+The headwaters site (colorado1) has by far the lowest concentrations of every ion. Further down, salt doesn't increase evenly. It comes mostly from certain tributaries and areas. The Dolores River has the highest chloride and sodium, likely from the natural salt brine in Paradox Valley, where Reclamation runs a salinity control project. The Gunnison has the highest sulfate, likely from the Mancos Shale soils in that basin, and the Colorado below Glenwood Springs (colorado3) picks up chloride and sodium from salty hot springs. At Lees Ferry (colorado5), concentrations drop a bit compared to colorado4, which makes sense since it sits right below Lake Powell, where the reservoir mixes and evens out the water. Bicarbonate wasn't measured at the headwaters site, so it shows as NA.
+
+
+# Trends in low-flow concentrations
+
+Water chemistry changes a lot with season and flow, so to compare years fairly I only used late-summer and fall samples (August–November), when the river is at low flow and mostly fed by groundwater. I took the median concentration for each year, then tested for long-term trends with the Mann-Kendall test and Sen's slope, which work for time series where one year is related to the next (unlike a regular linear model). I only tested site–ion combinations with at least 10 years of data.
+
+```{r low-flow}
+low_flow <- wq %>%
+  mutate(month = month(date), year = year(date)) %>%
+  filter(month %in% 8:11) %>%
+  group_by(basin, parameter, year) %>%
+  summarize(conc = median(conc, na.rm = TRUE), .groups = "drop") %>%
+  arrange(basin, parameter, year)
+
+# run Sen's slope and return a tidy table with the p-value and slope
+tidier_sens <- function(data){
+  model <- sens.slope(data)
+  tidy(model) %>%
+    mutate(slope = model$estimates)
+}
+```
+
+```{r trends}
+trends <- low_flow %>%
+  group_by(basin, parameter) %>%
+  filter(n() >= 10) %>%                      
+  nest() %>%
+  mutate(mods = map(data, ~ tidier_sens(.x$conc) %>%
+                      select(p.value, slope))) %>%   
+  unnest(mods) %>%
+  ungroup() %>%
+  select(basin, parameter, p.value, slope) %>%
+  mutate(trend = case_when(p.value >= 0.05 ~ "No significant trend",
+                           slope > 0 ~ "Increasing",
+                           TRUE ~ "Decreasing"),
+         basin = factor(basin, levels = sites$basin))
+```
+
+```{r trend-plot, fig.height = 6}
+ggplot(trends, aes(x = parameter, y = fct_rev(basin), fill = trend)) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(aes(label = round(slope, 2)), size = 3.5) +
+  scale_fill_manual(values = c("Increasing" = "#ef8a62",
+                               "Decreasing" = "#67a9cf",
+                               "No significant trend" = "grey88")) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank()) +
+  labs(x = "", y = "Site (upstream at top)", fill = "Trend (p < 0.05)",
+       title = "Long-term trends in low-flow ion concentrations",
+       subtitle = "Numbers are Sen's slope (change in mg/L per year)")
+```
+
+The trends split pretty clearly between upstream and downstream. At the upstream sites (Eagle River, Roaring Fork, and the Colorado below Glenwood Springs), chloride and sodium have been increasing, with the Eagle River rising the fastest (about 2 mg/L of chloride per year). One possible explanation is road salt, since these watersheds follow the I-70 corridor and fast-growing mountain towns, but this analysis can't confirm the cause. Downstream, salt levels have mostly been going down. The Dolores River has the biggest decreases in the whole data set, with chloride dropping about 13 mg/L per year and sodium about 7 mg/L per year. This lines up with Reclamation's Paradox Valley salinity control project, which pumps salty brine out of the river before it reaches the Dolores. The two lowest Colorado River sites also show smaller declines in sodium, chloride, and sulfate, which fits with basin-wide salinity control efforts. Most other site and ion combinations had no significant trend.
+
+
+# Concentration and streamflow
+
+Next I looked at how ion concentrations change with streamflow. I joined each water quality sample to the daily discharge on the same day at the same site, then fit a linear model of log(concentration) vs. log(discharge) for every site and ion. On a log–log scale, the slope shows how sensitive an ion is to flow: a slope near 0 means the concentration barely changes with flow, and a slope near −1 means the ion is simply diluted as more water comes through. The USGS download returned no daily discharge records for the Eagle River site, so it is not included in this part of the analysis, and the headwaters site (colorado1) only has discharge data for part of the study period.
+
+```{r cq-join}
+wq_q <- wq %>%
+  inner_join(q, by = c("siteid", "date")) %>%
+  filter(Flow > 0, conc > 0) %>%                 # logs need positive values
+  mutate(basin = factor(basin, levels = sites$basin))
+```
+
+## Example: sodium in the Dolores River
+
+```{r cq-example, fig.height = 5}
+wq_q %>%
+  filter(basin == "dolores", parameter == "Sodium") %>%
+  ggplot(aes(x = Flow, y = conc)) +
+  geom_point(alpha = 0.4, color = "#1f78b4") +
+  geom_smooth(method = "lm", color = "black") +
+  scale_x_log10() +
+  scale_y_log10() +
+  theme_minimal() +
+  labs(x = "Daily discharge (cfs, log scale)",
+       y = "Sodium (mg/L, log scale)",
+       title = "Sodium vs. discharge in the Dolores River")
+```
+
+## Models for every site and ion
+
+```{r cq-models}
+cq_models <- wq_q %>%
+  group_by(basin, parameter) %>%
+  filter(n() >= 20) %>%                          # need enough samples to fit a model
+  nest() %>%
+  mutate(mods = map(data, ~ lm(log10(conc) ~ log10(Flow), data = .x)),
+         tidy_mods = map(mods, tidy)) %>%
+  unnest(tidy_mods) %>%
+  ungroup() %>%
+  filter(term == "log10(Flow)") %>%
+  mutate(significant = if_else(p.value < 0.05, "Yes", "No"))
+```
+
+```{r cq-plot, fig.height = 7}
+ggplot(cq_models, aes(x = estimate, y = fct_rev(basin), color = significant)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(size = 2.5) +
+  facet_wrap(~ parameter, ncol = 4) +
+  scale_x_continuous(breaks = c(-1, -0.5, 0)) +
+  scale_color_manual(values = c("Yes" = "#1f78b4", "No" = "grey70")) +
+  theme_minimal() +
+  theme(panel.spacing = unit(1, "lines")) +
+  labs(x = "C–Q slope (log concentration vs. log discharge)",
+       y = "Site (upstream at top)",
+       color = "Significant (p < 0.05)",
+       title = "How sensitive is each ion to streamflow?",
+       subtitle = "Slopes below 0 mean higher flows dilute the ion")
+```
+
+Almost every ion at every site has a negative C–Q slope, meaning concentrations go down as streamflow goes up, so higher flows mostly dilute the river. Sodium and chloride are the most sensitive to flow, with slopes around −0.6 to −0.9, while bicarbonate, calcium, and potassium stay closer to 0. That makes sense because those ions come from steady rock weathering, so their concentrations stay more consistent. The most interesting result is at Lees Ferry (colorado5), where the slopes are close to 0 for every ion. Flow there is controlled by releases from Glen Canyon Dam, so the amount of water in the river is no longer closely tied to its chemistry the way it is upstream.
+
+
+# Conclusions
+
+**Have ion concentrations changed over time?** Yes, but in different directions depending on where you are in the basin. Upstream sites like the Eagle River and Roaring Fork have rising chloride and sodium, while downstream sites, especially the Dolores River, have declining salt levels. The downstream declines line up with salinity control projects like Paradox Valley, while the cause of the upstream increases (such as road salt) would need more research.
+
+**How do concentrations change with streamflow?** At almost every site, higher flows dilute the river, and sodium and chloride are the most sensitive to flow. Below Lake Powell, at Lees Ferry, flow and chemistry are mostly disconnected because releases from Glen Canyon Dam control the flow.
+
+Together, these results show that salinity in the Colorado River isn't just about how much water there is. It depends on specific salt sources, how they're managed, and how dams change the river.
+
+## Limitations
+
+- Sites were sampled over different years and at different frequencies, so the long-term medians aren't perfectly comparable between sites.
+- The Eagle River had no daily discharge data, and the headwaters site (colorado1) only has a partial discharge record.
+- Sen's slope tests for a steady trend over time, so it won't pick up changes that sped up, slowed down, or reversed partway through.
+- The C–Q models only look at flow. Other factors, like season, irrigation return flows, and reservoir operations, also affect concentrations.
+
+# Data sources
+
+- Water quality: [Water Quality Portal](https://www.waterqualitydata.us/), accessed through the {dataRetrieval} R package
+- Discharge and site information: [USGS Water Data API](https://api.waterdata.usgs.gov/), accessed through {dataRetrieval}
+- State boundaries: U.S. Census Bureau, accessed through the {tigris} R package

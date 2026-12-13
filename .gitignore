@@ -53,3 +53,9 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
+
+# data downloads (kept off GitHub)
+data/
+
+# Mac system files
+.DS_Store
